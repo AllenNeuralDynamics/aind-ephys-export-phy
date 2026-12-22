@@ -372,6 +372,109 @@ def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def clock_ticks(timestamps: dict):
+    """frames -> elapsed clock ticks, round((clock(frame) - clock_start) * fs), with
+    clock() the piecewise-linear mapping of timestamps_<recording_name>.json."""
+    fs = timestamps["sampling_frequency"]
+    mapping_frames = np.asarray(timestamps["mapping"]["pipeline_frame"], dtype=np.float64)
+    mapping_clock = np.asarray(timestamps["mapping"]["clock_s"], dtype=np.float64)
+    clock_start = timestamps["clock_start_s"]
+
+    def to_ticks(frames) -> np.ndarray:
+        clock = np.interp(np.asarray(frames, dtype=np.float64), mapping_frames, mapping_clock)
+        return np.round((clock - clock_start) * fs).astype(np.int64)
+
+    return to_ticks
+
+
+# Values of spike_noise.npy
+SPIKE_NOISE_CODES = {"none": 0, "line_noise": 1, "flatlining": 2}
+
+
+def find_noise_file(recording_name: str) -> Path | None:
+    """The noise collector's noise_<recording_name>.json (regions in pipeline frames)."""
+    for path in sorted(data_folder.rglob(f"noise_{recording_name}.json")):
+        try:
+            if "has_clock" in json.loads(path.read_text()):  # not preprocessing's per-job file
+                return path
+        except Exception:
+            continue
+    return None
+
+
+def noise_intervals(noise: dict) -> dict[str, list[tuple[int, int]]]:
+    """{kind: [(start, end) pipeline frames]}: flatlining events (whole extent) and
+    line-noise regions."""
+    return {
+        "flatlining": [
+            (int(e["pipeline_start_frame"]), int(e["pipeline_end_frame"]))
+            for e in (noise.get("flatlining") or {}).get("events", [])
+        ],
+        "line_noise": [
+            (int(r["pipeline_start_frame"]), int(r["pipeline_end_frame"]))
+            for r in (noise.get("line_noise") or {}).get("regions", [])
+        ],
+    }
+
+
+def add_noise_to_phy(phy_folder: Path, noise_file: Path, to_ticks) -> str:
+    """noise.json, spike_noise.npy and cluster_noise_fraction.tsv in a Phy folder.
+
+    Annotation only: no spike is removed and no other Phy file changes; phytastic
+    decides from these files what to do with the spikes in noise.
+
+    noise.json is the noise collector's file plus "phy": the intervals in the units
+    of spike_times.npy (clock ticks after the clock-time conversion, else frames).
+    spike_noise.npy: per spike (rows of spike_times.npy), 0 none, 1 line noise,
+    2 flatlining (flatlining wins where both). cluster_noise_fraction.tsv: each
+    cluster's share of spikes in noise (a column in Phy's cluster view).
+    """
+    noise = json.loads(noise_file.read_text())
+    frames = noise_intervals(noise)
+    units = "elapsed_ticks" if to_ticks is not None else "frames"
+    converted = {
+        kind: [
+            (int(to_ticks(a)), int(to_ticks(b - 1)) + 1) if to_ticks is not None else (a, b)
+            for a, b in intervals
+        ]
+        for kind, intervals in frames.items()
+    }
+    spike_times = np.load(phy_folder / "spike_times.npy", mmap_mode="r")[:, 0]
+    flags = np.zeros(spike_times.shape[0], dtype=np.uint8)
+    for kind in ("line_noise", "flatlining"):
+        for a, b in converted[kind]:
+            flags[np.searchsorted(spike_times, a) : np.searchsorted(spike_times, b)] = SPIKE_NOISE_CODES[kind]
+    del spike_times
+    np.save(phy_folder / "spike_noise.npy", flags)
+
+    clusters = np.load(phy_folder / "spike_clusters.npy", mmap_mode="r")
+    clusters = np.asarray(clusters).reshape(-1)
+    cluster_ids = np.unique(clusters)
+    index = np.searchsorted(cluster_ids, clusters)
+    total = np.bincount(index, minlength=cluster_ids.size)
+    noisy = np.bincount(index, weights=flags > 0, minlength=cluster_ids.size)
+    pd.DataFrame(
+        {"cluster_id": cluster_ids, "noise_fraction": np.round(noisy / np.maximum(total, 1), 6)}
+    ).to_csv(phy_folder / "cluster_noise_fraction.tsv", sep="\t", index=False)
+
+    noise["phy"] = {
+        "units": units,
+        "spike_noise_codes": SPIKE_NOISE_CODES,
+        "flatlining": [list(v) for v in converted["flatlining"]],
+        "line_noise": [list(v) for v in converted["line_noise"]],
+        "num_spikes": int(flags.size),
+        "num_spikes_in_flatlining": int((flags == SPIKE_NOISE_CODES["flatlining"]).sum()),
+        "num_spikes_in_line_noise": int((flags == SPIKE_NOISE_CODES["line_noise"]).sum()),
+    }
+    (phy_folder / "noise.json").write_text(json.dumps(noise, indent=2))
+    return (
+        f"noise from {noise_file.name}: {len(frames['flatlining'])} flatlining event(s), "
+        f"{len(frames['line_noise'])} line-noise region(s); "
+        f"{noise['phy']['num_spikes_in_flatlining']:,} + {noise['phy']['num_spikes_in_line_noise']:,} "
+        f"spike(s) flagged in spike_noise.npy"
+    )
+
+
 def convert_export_to_clock(
     phy_folder: Path, timestamps: dict, num_frames: int
 ) -> tuple[str | None, dict]:
@@ -406,13 +509,7 @@ def convert_export_to_clock(
         return "the export has raw data (dat_path), which is indexed by frame", {}
 
     fs = timestamps["sampling_frequency"]
-    mapping_frames = np.asarray(timestamps["mapping"]["pipeline_frame"], dtype=np.float64)
-    mapping_clock = np.asarray(timestamps["mapping"]["clock_s"], dtype=np.float64)
-    clock_start = timestamps["clock_start_s"]
-
-    def to_ticks(frames) -> np.ndarray:
-        clock = np.interp(np.asarray(frames, dtype=np.float64), mapping_frames, mapping_clock)
-        return np.round((clock - clock_start) * fs).astype(np.int64)
+    to_ticks = clock_ticks(timestamps)
 
     # ── spike_times ─────────────────────────────────────────────────────────
     spike_times = np.load(phy_folder / "spike_times.npy", mmap_mode="r+")
@@ -597,12 +694,15 @@ def export_phy_folder(
     copy_binary: bool,
     additional_properties: list[str],
     dtype,
+    noise_file: Path | None = None,
 ) -> str:
-    """One Phy folder: export_to_phy, the sampled waveforms if given, clock time, curation.json.
+    """One Phy folder: export_to_phy, the sampled waveforms if given, clock time,
+    noise flags, curation.json.
 
     Without sampled_waveforms, the waveforms are the analyzer's random_spikes, as
     export_to_phy writes them. Returns the export notes.
     """
+    to_ticks = None  # set when spike times are converted to clock ticks
     notes = ""
     export_to_phy_streamed(
         analyzer,
@@ -629,6 +729,8 @@ def export_phy_folder(
         skipped, summary = convert_export_to_clock(
             output_folder, timestamps, analyzer.get_num_samples()
         )
+        if skipped is None:
+            to_ticks = clock_ticks(timestamps)
         # Kept with the Phy output either way (frame to clock-time mapping, gaps)
         shutil.copy(timestamps_file, output_folder / "timestamps.json")
         if skipped is None:
@@ -663,6 +765,20 @@ def export_phy_folder(
                 f"\tNot converting spike_times with {timestamps_file.name}: {skipped}. "
                 "timestamps.json is in the Phy folder, but spike_times stay in frames"
             )
+
+    # Noise (flatlining, line noise) from the noise collector: an annotation of the
+    # spikes in noise for phytastic, after the clock conversion so rows match
+    # spike_times.npy. Never fails the export: without it the folder has no noise files
+    if noise_file is not None:
+        try:
+            note = add_noise_to_phy(output_folder, noise_file, to_ticks)
+            logging.info(f"\t{note}")
+        except Exception as e:
+            logging.exception("\tNoise annotation failed")
+            for name in ("noise.json", "spike_noise.npy", "cluster_noise_fraction.tsv"):
+                (output_folder / name).unlink(missing_ok=True)
+            note = f"noise annotation not written ({type(e).__name__}: {e})"
+        notes += f"\n- {note}.\n"
 
     # Copy curation.json to output folder
     if curation_file.is_file():
@@ -859,6 +975,9 @@ if __name__ == "__main__":
             data_folder.rglob(f"timestamps_{recording_name}.json"), None
         )
         curation_file = curated_base_folder / f"curation_{recording_name}.json"
+        noise_file = find_noise_file(recording_name)
+        if noise_file is not None:
+            logging.info(f"\tNoise regions from {noise_file.name}")
         export_notes = ""
         for kind, waveforms, output_folder in exports:
             if waveforms is not None:
@@ -874,6 +993,7 @@ if __name__ == "__main__":
                 SAVE_BINARY,
                 additional_properties,
                 dtype,
+                noise_file=noise_file,
             )
             if PHY_EXPORT == "both":
                 notes = f"\n{output_folder.name}:\n{notes}"
